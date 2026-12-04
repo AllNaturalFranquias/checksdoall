@@ -9,7 +9,8 @@ const DRY_RUN      = process.env.DRY_RUN === 'true';
 
 const MESES    = ['Janeiro','Fevereiro','Março','Abril','Maio','Junho','Julho','Agosto','Setembro','Outubro','Novembro','Dezembro'];
 const DOW_FULL = ['Domingo','Segunda-feira','Terça-feira','Quarta-feira','Quinta-feira','Sexta-feira','Sábado'];
-const ORDEM_LOJAS = ['Bigorrilho','Park Shopping','Batel','Maringá','Cascavel'];
+// Só as lojas de Curitiba recebem fatura por dezena (Cascavel e Maringá não — decisão 04/12/26)
+const ORDEM_LOJAS = ['Bigorrilho','Park Shopping','Batel'];
 
 function calcRange() {
   const dezenaInput = process.env.DEZENA;
@@ -30,9 +31,10 @@ function calcRange() {
   const anoAtual = hoje.getUTCFullYear();
   const mesStr   = pad(mesAtual);
 
-  if (dia === 11) return { de:`${anoAtual}-${mesStr}-01`, ate:`${anoAtual}-${mesStr}-10`, dezena:'1ª', mes:mesAtual, ano:anoAtual };
-  if (dia === 21) return { de:`${anoAtual}-${mesStr}-11`, ate:`${anoAtual}-${mesStr}-20`, dezena:'2ª', mes:mesAtual, ano:anoAtual };
-  if (dia ===  1) {
+  // Tolera até 2 dias de atraso do agendador do GitHub (ex.: run de 01/12 que só rodou em 02/12)
+  if (dia >= 11 && dia <= 13) return { de:`${anoAtual}-${mesStr}-01`, ate:`${anoAtual}-${mesStr}-10`, dezena:'1ª', mes:mesAtual, ano:anoAtual };
+  if (dia >= 21 && dia <= 23) return { de:`${anoAtual}-${mesStr}-11`, ate:`${anoAtual}-${mesStr}-20`, dezena:'2ª', mes:mesAtual, ano:anoAtual };
+  if (dia >=  1 && dia <=  3) {
     const prev      = new Date(Date.UTC(anoAtual, mesAtual - 2, 1));
     const mesAnt    = prev.getUTCMonth() + 1;
     const anoAnt    = prev.getUTCFullYear();
@@ -218,7 +220,7 @@ async function main() {
     }
   }
 
-  const lojas = ORDEM_LOJAS.filter(l => porLoja[l]).concat(Object.keys(porLoja).filter(l => !ORDEM_LOJAS.includes(l)));
+  const lojas = ORDEM_LOJAS.filter(l => porLoja[l]);
   const transporter = nodemailer.createTransport({ service: 'gmail', auth: { user: GMAIL_USER, pass: GMAIL_PASS } });
 
   for (const nomeLoja of lojas) {
