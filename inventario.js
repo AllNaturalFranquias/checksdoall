@@ -5976,6 +5976,10 @@ function copyLinha(btn, text) {
 const ETQ_CLOUD_CATEGORIAS = 'etiquetas_categorias';                 // compartilhado entre unidades
 const ETQ_CLOUD_CATALOGO   = 'etiquetas_catalogo_' + UNIT_ID;
 const ETQ_CLOUD_PEDIDOS    = 'etiquetas_pedidos_' + UNIT_ID;
+// Pedidos impressos já vencidos há mais de 2 dias (e cancelados) saem da fila e vão pro histórico.
+// A fila é baixada a cada poucos segundos pela estação/ponte — mantê-la pequena evita estourar o tráfego do Supabase.
+const ETQ_CLOUD_HISTORICO  = 'etiquetas_historico_' + UNIT_ID;
+const ETQ_ARQUIVAR_APOS_DIAS = 2;
 const ETQ_CLOUD_PRINTER      = 'etiquetas_printer_' + UNIT_ID;       // { pareado: true } — flag informativo
 const ETQ_CLOUD_DESPERDICIO  = 'etiquetas_desperdicio_' + UNIT_ID;
 const ETQ_CLOUD_COLABS       = 'etiquetas_colaboradores_' + UNIT_ID;
@@ -6294,6 +6298,7 @@ async function loadEtiquetasData() {
   }
   etqState.loaded  = true;
   etqState.loading = false;
+  etqArquivarAntigos(); // em segundo plano, não segura a tela
 }
 
 async function etqFetchKV(chave) {
@@ -6310,13 +6315,55 @@ async function etqFetchKV(chave) {
 }
 
 async function etqSaveKV(chave, itens) {
-  if (!SUPABASE_CONFIGURED) return;
+  if (!SUPABASE_CONFIGURED) return false;
   try {
-    await fetch(`${SUPABASE_URL}/rest/v1/inventario_dados`, {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/inventario_dados`, {
       method:  'POST',
       headers: { ...supabaseHeaders(), 'Prefer': 'resolution=merge-duplicates' },
       body:    JSON.stringify({ chave, estado: { itens }, atualizado_em: new Date().toISOString() })
     });
+    return res.ok;
+  } catch (e) { return false; }
+}
+
+// Só a data da última alteração (poucos bytes) — pra não baixar a fila inteira à toa
+async function etqFetchStamp(chave) {
+  if (!SUPABASE_CONFIGURED) return null;
+  try {
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/inventario_dados?chave=eq.${chave}&select=atualizado_em`,
+      { headers: supabaseHeaders() }
+    );
+    if (!res.ok) return null;
+    const rows = await res.json();
+    return (rows && rows[0] && rows[0].atualizado_em) || null;
+  } catch (e) { return null; }
+}
+
+function etqDeveArquivar(p, corte) {
+  return p.status === 'cancelado' || (p.status === 'impresso' && (p.validade || '') < corte);
+}
+
+// Move pro histórico os pedidos que não precisam mais ficar na fila. Grava o histórico ANTES de enxugar a fila.
+async function etqArquivarAntigos() {
+  const d = new Date(); d.setHours(0,0,0,0); d.setDate(d.getDate() - ETQ_ARQUIVAR_APOS_DIAS);
+  const corte = etqIsoLocal(d);
+  if (!etqState.pedidos.some(p => etqDeveArquivar(p, corte))) return;
+  try {
+    const fresh = await etqFetchKV(ETQ_CLOUD_PEDIDOS);
+    if (!fresh || !fresh.itens) return;
+    const velhos = fresh.itens.filter(p => etqDeveArquivar(p, corte));
+    if (!velhos.length) return;
+    const hist = await etqFetchKV(ETQ_CLOUD_HISTORICO);
+    const histItens = (hist && hist.itens) || [];
+    const jaTem = new Set(histItens.map(p => p.id));
+    const okHist = await etqSaveKV(ETQ_CLOUD_HISTORICO, velhos.filter(p => !jaTem.has(p.id)).concat(histItens));
+    if (!okHist) return;
+    // re-lê de novo: a ponte/estação pode ter gravado no meio
+    const fresh2 = await etqFetchKV(ETQ_CLOUD_PEDIDOS);
+    const lista = (fresh2 && fresh2.itens) ? fresh2.itens : fresh.itens;
+    const ativos = lista.filter(p => !etqDeveArquivar(p, corte));
+    if (await etqSaveKV(ETQ_CLOUD_PEDIDOS, ativos)) etqState.pedidos = ativos;
   } catch (e) {}
 }
 
@@ -6910,8 +6957,26 @@ function etqOpenHistorico() {
   etqShowInlineModal(`
     <h2>Histórico de Etiquetas</h2>
     <div class="etq-hist-list">${rows || '<p class="etq-hint">Nenhuma etiqueta ainda.</p>'}</div>
+    <div id="etqHistArquivo"><button class="inv-modal-cancel" onclick="etqVerArquivo()">📦 Ver mais antigos</button></div>
     <button class="inv-modal-cancel" onclick="etqCloseInlineModal()">Fechar</button>
   `, true);
+}
+
+// Histórico arquivado (vencidos/cancelados) — só baixa quando alguém pede
+async function etqVerArquivo() {
+  const box = document.getElementById('etqHistArquivo');
+  if (!box) return;
+  box.innerHTML = '<p class="etq-hint">Carregando…</p>';
+  const hist = await etqFetchKV(ETQ_CLOUD_HISTORICO);
+  const itens = ((hist && hist.itens) || []).slice().sort((a, b) => (b.criadoEm || '').localeCompare(a.criadoEm || '')).slice(0, 200);
+  box.innerHTML = itens.length ? `<div class="etq-hist-list">${itens.map(p => `
+    <div class="etq-hist-row">
+      <div>
+        <strong>${escHtml(p.produto)}</strong>
+        <div class="etq-hist-meta">Lote ${escHtml(p.lote)} · manip. ${etqFmtData(p.manipulacao)} · validade ${etqFmtData(p.validade)}</div>
+        <div class="etq-hist-meta">${escHtml(p.criadoPor)} · ${p.status === 'cancelado' ? '✖ cancelado' : '🖨️ impresso'}</div>
+      </div>
+    </div>`).join('')}</div>` : '<p class="etq-hint">Nada arquivado.</p>';
 }
 
 async function etqReimprimir(pedidoId) {
@@ -7032,8 +7097,14 @@ async function etqPrintPedido(pedido) {
 // Só roda depois que a impressora for pareada neste aparelho (botão "Parear impressora").
 function startEtiquetasPolling() {
   if (etqPollTimer) return;
+  let ultimoStamp = null;
   etqPollTimer = setInterval(async () => {
     if (!etqUsbDevice) return;
+    // Pergunta só "mudou?" (poucos bytes); baixa a fila só quando mudou ou se ficou pendente da última vez
+    const stamp = await etqFetchStamp(ETQ_CLOUD_PEDIDOS);
+    const temPendente = etqState.pedidos.some(p => p.status === 'pendente');
+    if (stamp && stamp === ultimoStamp && !temPendente) return;
+    ultimoStamp = stamp;
     const fresh = await etqFetchKV(ETQ_CLOUD_PEDIDOS);
     if (!fresh || !fresh.itens) return;
     etqState.pedidos = fresh.itens;
